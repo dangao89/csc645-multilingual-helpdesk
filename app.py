@@ -9,6 +9,7 @@ init_telemetry()  # initialize before Flask or any Azure SDK imports
 
 import os
 import json
+import re                          # guide p14 logging: redact secrets / strip newlines
 import shutil
 import subprocess
 import tempfile
@@ -70,6 +71,9 @@ stage_language_hist     = meter.create_histogram("stage_language_ms")
 stage_tts_hist          = meter.create_histogram("stage_tts_ms")
 # Our domain metric (product brief): translation latency per language
 translation_hist        = meter.create_histogram("translation_latency_ms")   # name as in the product brief
+# Part I Track 1 (spec p11: "a new stage with its own span and metric"): automatic language ID
+language_detection_counter = meter.create_counter("language_detection_total")       # one per auto request
+language_agreement_hist    = meter.create_histogram("language_detection_agreement")  # 0-1, share of segments that agree
 
 
 def timed_stage(fn, *args, **kwargs):
@@ -96,9 +100,77 @@ def stage_span(name):
             raise
 
 
+# Things that look like secrets: long hex keys, key=/token=/signature= values, long base64 strings
+_SECRET_RE = re.compile(r"(?i)((?:key|token|signature|sig|password|secret|instrumentationkey)\s*[=:]\s*)\S+"
+                        r"|\b[0-9a-f]{32,}\b|[A-Za-z0-9+/_-]{40,}={0,2}")
+
+
+def _clean_log_value(value, limit=200):
+    """One safe log value: secrets redacted, newlines/control characters removed (no multi-line
+    log injection), length limited."""
+    text = _SECRET_RE.sub(lambda m: (m.group(1) or "") + "[REDACTED]", str(value))
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+    return text[:limit]
+
+
+def sdk_error_summary(details):
+    """Turn a raw Speech/TTS SDK error text into safe fields: a category, the HTTP status number
+    and SPXERR_ code if present. The raw text itself is never logged, because it is not
+    guaranteed to be free of recognized text or other patient data (ChatGPT review)."""
+    text = str(details or "")
+    low = text.lower()
+    # only a number that the text marks as a status: "(401)", "status 429", "HTTP 403", "error code: 1013"
+    # (not any 3-digit number, e.g. port 443) (ChatGPT review)
+    http = re.search(r"(?:\(|\bstatus(?:\s*code)?\s*[:=]?\s*|\bHTTP(?:/\d(?:\.\d)?)?\s+)([45]\d\d)\b", text, re.I)
+    http_code = http.group(1) if http else None
+    spx = re.search(r"\bSPXERR_[A-Z_]+\b", text)
+    # quota / rate limit first, so "subscription quota exceeded" is not called authentication (ChatGPT review)
+    if http_code == "429" or "quota" in low or "throttl" in low or "too many" in low or "resource constraint" in low:
+        category = "rate_limit_or_quota"
+    elif http_code == "401" or "authentic" in low or "invalid subscription key" in low or "access denied" in low:
+        category = "authentication"            # wrong key or wrong region (guide p14)
+    elif http_code == "403" or "forbidden" in low:
+        category = "forbidden"
+    elif "timeout" in low or "timed out" in low:
+        category = "timeout"
+    elif "websocket" in low or "connection" in low or "network" in low or "dns" in low:
+        category = "connection"
+    elif "header" in low or "format" in low:
+        category = "audio_format"              # e.g. SPXERR_INVALID_HEADER (guide p15)
+    elif "voice" in low:
+        category = "voice_not_found"
+    elif "language" in low or "locale" in low:
+        category = "unsupported_language"
+    else:
+        category = "other"
+    return {"category": category, "http": http_code,
+            "spx": spx.group(0) if spx else None}
+
+
+def safe_locale(value):
+    """Log only locales this app knows; anything else a client typed is logged as 'invalid'."""
+    known = set(AUTO_DETECT_LANGUAGES) | set(VOICES) | set(ALTERNATE_LOCALE) \
+        | set(ALTERNATE_LOCALE.values()) | {AUTO_LANGUAGE}
+    return value if value in known else "invalid"
+
+
+def log_service_error(label, **fields):
+    """Debugging guide p14: print WHY an Azure call failed to stdout, so it shows up in the
+    App Service application log (az webapp log tail / _default_docker.log).
+    Callers pass only codes, status numbers, exception TYPE names, known locales and Azure SDK
+    diagnostics; never keys, audio, transcripts, user text or raw exception messages (ChatGPT review).
+    Every value is cleaned again here. Logging must never break a request, so failures are ignored."""
+    try:
+        parts = " ".join(f"{k}={_clean_log_value(v)}" for k, v in fields.items())
+        print(f"{label}: {parts}", flush=True)
+    except Exception:
+        pass
+
+
 def metric_language(locale):
     """Keep the 'language' label a small, known set (cardinality): unknown -> 'other'."""
-    known = set(VOICES) | set(ALTERNATE_LOCALE) | set(ALTERNATE_LOCALE.values())
+    # Part I Track 1: "auto" is a known label too (errors before the language was detected)
+    known = set(VOICES) | set(ALTERNATE_LOCALE) | set(ALTERNATE_LOCALE.values()) | {AUTO_LANGUAGE}
     return locale if locale in known else "other"
 
 
@@ -143,16 +215,23 @@ def emit_pipeline_metrics(stt_result, language_result, tts_result,
 
 def emit_pipeline_event(stt_result, lang_result, audio_format,
                         success=True, error_stage=None, error_msg=None,
-                        requested_language=None, exc=None, span=None):
+                        requested_language=None, exc=None, span=None, detection=None):
     """Part G4: record pipeline_completed / pipeline_error as attributes on the
     current request span (shows up as customDimensions in the requests table).
     error_msg must be a short fixed text written by us (never raw SDK/Translator
     text, which could echo patient data). exc = the original exception, passed
     only for real server/service failures (5xx); 4xx get attributes only.
     span = the request span (Part G5 passes it in, because inside pipeline.process
-    the "current" span is no longer the request)."""
+    the "current" span is no longer the request).
+    detection = Part I Track 1 info {mode, outcome, detected?} (fixed labels only; detected is
+    left out in manual mode and when no language was identified - ChatGPT review)."""
     try:
         span = span or trace.get_current_span()
+        if detection:
+            span.set_attribute("language.mode", detection["mode"])
+            span.set_attribute("language.outcome", detection["outcome"])
+            if detection.get("detected"):
+                span.set_attribute("language.detected", detection["detected"])
         # language = what the patient chose (same as the G3 metrics label)
         lang = metric_language(requested_language or (stt_result or {}).get("language"))
         if success:
@@ -196,6 +275,41 @@ def emit_translation_metric(ms, language):
         print("WARNING: could not record translation metric:", e)
 
 
+def detection_summary(stt, requested_language):
+    """Part I Track 1: safe numbers about the language ID decision (no text).
+    agreement = share of the voting segments whose language equals the winner (1.0 = all agree)."""
+    det = stt.get("language_detection") or {}
+    per_segment = det.get("per_segment") or []
+    votes = [d for d in per_segment if d and str(d).lower() != "unknown"]
+    detected = stt.get("detected_language")
+    agreement = votes.count(detected) / len(votes) if (votes and detected) else None
+    return {"mode": "auto" if requested_language == AUTO_LANGUAGE else "manual",
+            "detected": detected, "segments": len(per_segment),
+            "voted_segments": len(votes), "agreement": agreement}
+
+
+# Part I Track 1: the fixed outcomes of language ID (ChatGPT review)
+LID_DETECTED, LID_UNCERTAIN, LID_NO_DETECTION, LID_NO_SPEECH = \
+    "detected", "uncertain", "no_detection", "no_speech"
+
+
+def emit_language_id_metrics(summary, outcome):
+    """Part I Track 1 metrics: one count per AUTO request that reached language ID, including
+    no_speech and no_detection (ChatGPT review). Labels stay low-cardinality: detected_language =
+    a known locale, "other" or "none"; outcome = one of the four fixed values above."""
+    try:
+        if summary["mode"] != "auto":
+            return
+        has_lang = outcome in (LID_DETECTED, LID_UNCERTAIN) and summary["detected"]
+        lang = metric_language(summary["detected"]) if has_lang else "none"
+        language_detection_counter.add(1, {"detected_language": lang, "outcome": outcome})
+        if has_lang and summary["agreement"] is not None:
+            language_agreement_hist.record(summary["agreement"], {"detected_language": lang})
+    except Exception as e:
+        # monitoring must never break the request
+        print("WARNING: could not record language ID metrics:", type(e).__name__)
+
+
 ALLOWED_EXT = {".wav", ".mp3", ".ogg", ".webm", ".m4a", ".aac"}
 TICKS_PER_SECOND = 10_000_000  # SDK time unit is 100 ns
 LOW_WORD_CONFIDENCE = 0.70     # Part H item 1: flag words below this
@@ -208,6 +322,18 @@ ALTERNATE_LOCALE = {
     "es-ES": "es-MX", "es-MX": "es-ES",
     "zh-CN": "zh-TW", "zh-TW": "zh-CN",
 }
+
+# Part I Track 1: automatic spoken-language identification.
+# When the user picks "auto", Azure guesses which of these languages is being spoken.
+# Continuous mode allows at most 10 candidates (at-start mode allows only 4).
+AUTO_LANGUAGE = "auto"
+AUTO_DETECT_LANGUAGES = ["en-US", "zh-CN", "es-ES", "ja-JP", "ko-KR",
+                         "fr-FR", "de-DE", "pt-BR", "ru-RU", "it-IT"]
+# Part I Track 1: if the final speech confidence in auto mode is this low, the language was
+# probably detected wrongly (a heavily accented Spanish recording was detected as en-US with
+# confidence 0.18-0.33, while correct detections scored 0.79-0.95), so the UI asks the user
+# to confirm the language.
+AUTO_UNCERTAIN_BELOW = 0.50
 
 
 # ---------------- Part H item 3: SQLite log of confidence scores and retry decisions ----------------
@@ -254,7 +380,7 @@ def init_db():
                 word_conf_avg         REAL,
                 word_conf_min         REAL,
                 low_confidence_words  INTEGER,  -- words below 0.70 in the kept result
-                attempts_json         TEXT,     -- EVERY attempt: locale, score and each word's score
+                attempts_json         TEXT,     -- EVERY attempt: locale, score and each word's score (no text)
                 duration_seconds      REAL,
                 first_stt_ms          INTEGER,
                 retry_stt_ms          INTEGER
@@ -307,12 +433,26 @@ except sqlite3.Error as e:          # never stop the app because of the log
 def to_wav_16k_mono(src_path):
     """Convert non-WAV audio to 16kHz mono WAV with ffmpeg. Returns None if not possible."""
     if shutil.which("ffmpeg") is None:
+        log_service_error("FFMPEG ERROR", problem="ffmpeg is not installed (startup.sh installs it on every start)")
         return None
     out_path = src_path + ".converted.wav"
     result = subprocess.run(
         ["ffmpeg", "-y", "-i", src_path, "-ac", "1", "-ar", "16000", out_path],
         capture_output=True,
     )
+    if result.returncode != 0:
+        # guide p13: log ffmpeg's return code + a short category. Raw stderr is NOT logged:
+        # it can contain the file's embedded metadata (title, artist...) (ChatGPT review)
+        err = result.stderr.decode("utf-8", "replace").lower()
+        if "invalid data found" in err:
+            category = "invalid_data"
+        elif "does not contain any stream" in err or "no audio" in err:
+            category = "no_audio_stream"
+        elif "no such file" in err:
+            category = "file_missing"
+        else:
+            category = "other"
+        log_service_error("FFMPEG ERROR", returncode=result.returncode, category=category)
     return out_path if result.returncode == 0 else None
 
 
@@ -326,13 +466,28 @@ def is_valid_wav(path):
 
 def transcribe_wav(wav_path, language):
     """Transcribe the whole file with continuous recognition."""
-    speech_config = speechsdk.SpeechConfig(subscription=SPEECH_KEY, region=SPEECH_REGION)
-    speech_config.speech_recognition_language = language
+    if language == AUTO_LANGUAGE:
+        # Part I Track 1 (ChatGPT review): Microsoft's docs say continuous language ID must use
+        # the universal v2 endpoint, so auto mode builds SpeechConfig from that endpoint.
+        endpoint = f"wss://{SPEECH_REGION}.stt.speech.microsoft.com/speech/universal/v2"
+        speech_config = speechsdk.SpeechConfig(subscription=SPEECH_KEY, endpoint=endpoint)
+    else:
+        speech_config = speechsdk.SpeechConfig(subscription=SPEECH_KEY, region=SPEECH_REGION)
     speech_config.output_format = speechsdk.OutputFormat.Detailed
     speech_config.request_word_level_timestamps()
-
     audio_config = speechsdk.audio.AudioConfig(filename=wav_path)
-    recognizer = speechsdk.SpeechRecognizer(speech_config=speech_config, audio_config=audio_config)
+
+    if language == AUTO_LANGUAGE:
+        # Part I Track 1: let Azure identify the language while it transcribes (one pass).
+        # "Continuous" re-checks the language for every segment and allows up to 10 candidates.
+        speech_config.set_property(speechsdk.PropertyId.SpeechServiceConnection_LanguageIdMode, "Continuous")
+        auto_config = speechsdk.languageconfig.AutoDetectSourceLanguageConfig(languages=AUTO_DETECT_LANGUAGES)
+        recognizer = speechsdk.SpeechRecognizer(speech_config=speech_config,
+                                                auto_detect_source_language_config=auto_config,
+                                                audio_config=audio_config)
+    else:
+        speech_config.speech_recognition_language = language
+        recognizer = speechsdk.SpeechRecognizer(speech_config=speech_config, audio_config=audio_config)
 
     done = threading.Event()   # Pitfall 3: wait for the callback to finish
     segments = []
@@ -340,11 +495,19 @@ def transcribe_wav(wav_path, language):
 
     def on_recognized(evt):
         if evt.result.reason == speechsdk.ResultReason.RecognizedSpeech:
-            segments.append(json.loads(evt.result.json))
+            seg = json.loads(evt.result.json)
+            if language == AUTO_LANGUAGE:
+                # Part I Track 1: the language Azure detected for THIS segment
+                seg["_detected"] = speechsdk.AutoDetectSourceLanguageResult(evt.result).language
+            segments.append(seg)
 
     def on_canceled(evt):
         if evt.cancellation_details.reason == speechsdk.CancellationReason.Error:
-            errors.append(evt.cancellation_details.error_details)
+            errors.append(evt.cancellation_details.error_details)   # keep the error first
+            # guide p14: log the reason + Azure's error details (EndOfStream at file end is normal)
+            log_service_error("SPEECH CANCELED", reason=evt.cancellation_details.reason,
+                              code=evt.cancellation_details.code, language=safe_locale(language))
+            log_service_error("SPEECH ERROR", **sdk_error_summary(evt.cancellation_details.error_details))
         done.set()
 
     recognizer.recognized.connect(on_recognized)
@@ -380,9 +543,24 @@ def transcribe_wav(wav_path, language):
     with wave.open(wav_path, "rb") as w:
         duration = w.getnframes() / float(w.getframerate())
 
+    # Part I Track 1: one language for the whole recording = the one detected in most segments
+    # (ties go to the language heard first). None if no speech was recognized.
+    # per_segment keeps one entry per segment (ChatGPT review); empty or "Unknown" results do not vote.
+    detected_per_segment = [seg.get("_detected") for seg in segments] if language == AUTO_LANGUAGE else []
+    votes = [d for d in detected_per_segment if d and d.lower() != "unknown"]
+    if language == AUTO_LANGUAGE:
+        detected = max(votes, key=votes.count) if votes else None
+    else:
+        detected = language
+
     return {
         "transcript": " ".join(t for t in texts if t),
-        "language": language,
+        "language": detected,
+        "language_detection": {
+            "mode": "auto" if language == AUTO_LANGUAGE else "manual",
+            "candidates": AUTO_DETECT_LANGUAGES if language == AUTO_LANGUAGE else [language],
+            "per_segment": detected_per_segment,
+        },
         "duration_seconds": round(duration, 2),
         "confidence": round(sum(confidences) / len(confidences), 2) if confidences else None,
         # Part H item 2: unrounded mean of the segment scores, used for the 0.85 decision
@@ -446,17 +624,25 @@ def transcribe_upload(file, language, endpoint="/transcribe"):
 
 
 def summarize_attempt(locale, res):
-    """Part H item 3: what we keep about each attempt (also the one we throw away)."""
-    return {"locale": locale, "confidence": res["confidence_raw"], "transcript": res["transcript"],
-            "words": [{"word": w["word"], "confidence": w["confidence"]} for w in res["words"]]}
+    """Part H item 3: what we keep about each attempt (also the one we throw away).
+    Spec Part H: "log all confidence SCORES and retry decisions" -> scores only. The transcript
+    and the word texts are NOT stored, so the database holds no patient speech (ChatGPT review)."""
+    return {"locale": locale, "confidence": res["confidence_raw"], "word_count": len(res["words"]),
+            "word_scores": [w["confidence"] for w in res["words"]]}
 
 
 def transcribe_with_retry(wav_path, language):
     """Part H item 2: transcribe once; if overall confidence is below 0.85, re-submit the
     same audio with the alternate locale and keep whichever result is better."""
+    requested = language
     t = time.time()
     first = transcribe_wav(wav_path, language)
     first_ms = int((time.time() - t) * 1000)
+    # Part I Track 1: in auto mode, the rest of Part H works on the language Azure DETECTED
+    # (e.g. detected es-ES -> retry es-MX). None = no speech recognized -> nothing to retry.
+    detected = first["language"] if requested == AUTO_LANGUAGE else None
+    if requested == AUTO_LANGUAGE:
+        language = detected or AUTO_LANGUAGE
     attempts = [summarize_attempt(language, first)]   # Part H item 3: logged to SQLite
     # Overall confidence = mean of the segment scores. Compare the UNROUNDED value;
     # no speech recognized counts as 0.
@@ -476,7 +662,8 @@ def transcribe_with_retry(wav_path, language):
 
     def keep_first(reason):
         retry["reason"] = reason
-        return {**first, "recognition_language": language, "retry": retry, "_attempts": attempts}
+        return {**first, "recognition_language": language, "retry": retry, "_attempts": attempts,
+                "requested_language": requested, "detected_language": detected}
 
     if first_conf >= RETRY_CONFIDENCE:
         return keep_first(f"confidence {first['confidence']} is at or above {RETRY_CONFIDENCE}: no retry needed")
@@ -489,8 +676,10 @@ def transcribe_with_retry(wav_path, language):
     try:
         second = transcribe_wav(wav_path, alt)
     except Exception as e:   # the retry is optional: any failure keeps the first result
+        log_service_error("SPEECH RETRY FAILED", retry_locale=safe_locale(alt), error_type=type(e).__name__)
         retry["retry_stt_ms"] = int((time.time() - t) * 1000)
-        return keep_first(f"retry with {alt} failed ({type(e).__name__}: {str(e)[:100]}): kept {language} result")
+        # only the exception TYPE: the SDK message is not guaranteed free of patient data (ChatGPT review)
+        return keep_first(f"retry with {alt} failed ({type(e).__name__}): kept {language} result")
     retry["retry_stt_ms"] = int((time.time() - t) * 1000)
     retry["retry_confidence"] = second["confidence"]
     attempts.append(summarize_attempt(alt, second))
@@ -503,7 +692,13 @@ def transcribe_with_retry(wav_path, language):
                else f"{alt} scored higher ({second['confidence']} > {first['confidence']})")
         retry["used_locale"] = alt
         retry["reason"] = f"{why}: using {alt} result"
-        return {**second, "recognition_language": alt, "retry": retry, "_attempts": attempts}
+        result = {**second, "recognition_language": alt, "retry": retry, "_attempts": attempts,
+                  "requested_language": requested, "detected_language": detected}
+        # Part I Track 1: the retry runs in manual mode (one locale). In auto mode keep the
+        # detection info from the first attempt; in manual mode keep the retry's own (ChatGPT review)
+        if requested == AUTO_LANGUAGE:
+            result["language_detection"] = first["language_detection"]
+        return result
     return keep_first(f"{alt} did not score higher ({second['confidence']} <= {first['confidence']}): kept {language} result")
 
 
@@ -515,6 +710,8 @@ def transcribe():
     except AudioError as e:
         return jsonify({"error": str(e)}), e.status
     except RuntimeError as e:
+        log_service_error("SPEECH FAILED", endpoint="/transcribe", error_type=type(e).__name__,
+                          **sdk_error_summary(e))   # category + codes only, never the raw text
         return jsonify({"error": "Speech service error: " + str(e)}), 502
 
 
@@ -532,23 +729,32 @@ def analyze_text(text, locale="en"):
     lang = to_language_code(locale)
     docs = [text]
 
-    kp = text_client.extract_key_phrases(docs, language=lang)[0]
-    ner = text_client.recognize_entities(docs, language=lang)[0]
-    sent = text_client.analyze_sentiment(docs, language=lang)[0]
+    try:
+        kp = text_client.extract_key_phrases(docs, language=lang)[0]
+        ner = text_client.recognize_entities(docs, language=lang)[0]
+        sent = text_client.analyze_sentiment(docs, language=lang)[0]
+    except Exception as e:   # e.g. 401 wrong key/endpoint, 429 rate limit (guide p14-15)
+        log_service_error("LANGUAGE ERROR", status=getattr(e, "status_code", None),
+                          code=getattr(getattr(e, "error", None), "code", None), error_type=type(e).__name__)
+        raise
     for r in (kp, ner, sent):
         if r.is_error:
+            log_service_error("LANGUAGE ERROR", code=r.error.code)
             raise RuntimeError(r.error.message)
 
     # Linked entities are optional: Microsoft stopped onboarding new customers in 2025.
     try:
         le = text_client.recognize_linked_entities(docs, language=lang)[0]
         if le.is_error:
+            log_service_error("LINKED ENTITIES UNAVAILABLE", code=le.error.code)   # optional feature
             linked = {"available": False, "reason": le.error.message}
         else:
             linked = {"available": True, "items": [
                 {"name": e.name, "url": e.url, "source": e.data_source} for e in le.entities
             ]}
     except Exception as e:
+        log_service_error("LINKED ENTITIES UNAVAILABLE", status=getattr(e, "status_code", None),
+                          error_type=type(e).__name__)
         linked = {"available": False, "reason": str(e)[:200]}
 
     return {
@@ -596,6 +802,12 @@ VOICES = {
     "es-ES": [("es-ES-ElviraNeural", "friendly"), ("es-ES-AlvaroNeural", "formal"), ("es-ES-AbrilNeural", "energetic")],
     "ko-KR": [("ko-KR-SunHiNeural", "friendly"), ("ko-KR-InJoonNeural", "formal"), ("ko-KR-BongJinNeural", "casual")],
     "ja-JP": [("ja-JP-NanamiNeural", "friendly"), ("ja-JP-KeitaNeural", "formal"), ("ja-JP-AoiNeural", "energetic")],
+    # Part I Track 1: native voices for the 5 extra auto-detect languages
+    "fr-FR": [("fr-FR-DeniseNeural", "friendly"), ("fr-FR-HenriNeural", "formal"), ("fr-FR-JosephineNeural", "energetic")],
+    "de-DE": [("de-DE-KatjaNeural", "friendly"), ("de-DE-ConradNeural", "formal"), ("de-DE-AmalaNeural", "energetic")],
+    "pt-BR": [("pt-BR-FranciscaNeural", "friendly"), ("pt-BR-AntonioNeural", "formal"), ("pt-BR-BrendaNeural", "energetic")],
+    "ru-RU": [("ru-RU-SvetlanaNeural", "friendly"), ("ru-RU-DmitryNeural", "formal"), ("ru-RU-DariyaNeural", "energetic")],
+    "it-IT": [("it-IT-ElsaNeural", "friendly"), ("it-IT-DiegoNeural", "formal"), ("it-IT-IsabellaNeural", "energetic")],
 }
 # Any other language: multilingual voices that can read text in many languages.
 MULTILINGUAL_VOICES = [("en-US-AvaMultilingualNeural", "friendly"),
@@ -635,6 +847,7 @@ def synthesize(text, voice):
     result = synthesizer.speak_text_async(text).get()
     if result.reason != speechsdk.ResultReason.SynthesizingAudioCompleted:
         details = result.cancellation_details
+        log_service_error("TTS ERROR", voice=voice, reason=details.reason, **sdk_error_summary(details.error_details))
         raise RuntimeError(f"TTS failed: {details.reason} {details.error_details}")
     return result.audio_data
 
@@ -660,6 +873,12 @@ def translate(text, to_lang, from_lang=None):
     }
     r = requests.post(TRANSLATOR_URL, params=params, headers=headers, json=[{"text": text}], timeout=15)
     if r.status_code != 200:
+        # guide p14: log the HTTP status + Azure's error code only (not the raw body)
+        try:
+            tr_code = r.json().get("error", {}).get("code")
+        except Exception:
+            tr_code = None
+        log_service_error("TRANSLATOR ERROR", status=r.status_code, code=tr_code)
         raise RuntimeError(f"Translator error {r.status_code}: {r.text[:200]}")
     return r.json()[0]["translations"][0]["text"]
 
@@ -739,12 +958,15 @@ def run_pipeline(audio_file, audio_format, request_span):
                             span=request_span)
         return jsonify({"error": str(e)}), e.status
     except RuntimeError as e:
+        log_service_error("SPEECH FAILED", endpoint="/process", error_type=type(e).__name__,
+                          **sdk_error_summary(e))   # category + codes only, never the raw text
         emit_pipeline_event(None, None, audio_format, success=False, error_stage="stt",
                             error_msg="Speech service error", requested_language=language, exc=e,
                             span=request_span)
         return jsonify({"error": "Speech service error: " + str(e)}), 502
     except Exception as e:
         # anything unexpected in upload/STT (ChatGPT G4 review)
+        log_service_error("PIPELINE ERROR", stage="stt", error_type=type(e).__name__)
         emit_pipeline_event(None, None, audio_format, success=False, error_stage="stt",
                             error_msg="Unexpected STT error", requested_language=language, exc=e,
                             span=request_span)
@@ -752,10 +974,80 @@ def run_pipeline(audio_file, audio_format, request_span):
     timings["stt_ms"] = int(stt_ms)   # includes the retry, if any
 
     if not stt["transcript"]:
+        # guide p15: "recognition ends with no text and no error" -> log it (no transcript to leak)
+        log_service_error("SPEECH NO TEXT", language=safe_locale(language), duration_s=stt.get("duration_seconds"))
+        # Part I Track 1: an auto request with no speech still counts in language_detection_total
+        # (ChatGPT review), so the counter really is one per auto request
+        no_speech_detection = None
+        if language == AUTO_LANGUAGE:
+            emit_language_id_metrics(detection_summary(stt, language), LID_NO_SPEECH)
+            no_speech_detection = {"mode": "auto", "outcome": LID_NO_SPEECH}
         emit_pipeline_event(stt, None, audio_format, success=False, error_stage="stt",
                             error_msg="No speech recognized in the audio.", requested_language=language,
-                            span=request_span)
+                            span=request_span, detection=no_speech_detection)
         return jsonify({"error": "No speech recognized in the audio.", "transcription": stt}), 422
+
+    # Part I Track 1: "auto" -> from here on, use the language Azure detected
+    # (translation back, voice, metrics). requested_language keeps what the user chose.
+    # Spec p11: the language ID decision is its own stage with its own span and metric.
+    # (Azure detects the language in the SAME recognition pass, so the detection time itself
+    # is inside stage.speech_to_text; this span records the decision: vote, agreement, warning.)
+    requested_language = language
+    lid = detection_summary(stt, requested_language)
+    with stage_span("stage.language_id") as lid_span:
+        lid_span.set_attribute("language_id.mode", lid["mode"])
+        lid_span.set_attribute("language_id.requested", metric_language(requested_language))
+        lid_span.set_attribute("language_id.segments", lid["segments"])
+        lid_span.set_attribute("language_id.voted_segments", lid["voted_segments"])
+        if language == AUTO_LANGUAGE:
+            detected = stt.get("detected_language")
+            if not detected:
+                # speech was recognized but every segment came back without a language
+                # (e.g. "Unknown"): stop here instead of translating from "auto" (ChatGPT review)
+                # fixed outcome, no uncertain flag, stage marked failed (ChatGPT review)
+                lid_span.set_attribute("language_id.outcome", LID_NO_DETECTION)
+                lid_span.set_status(Status(StatusCode.ERROR, "language not identified"))
+                emit_language_id_metrics(lid, LID_NO_DETECTION)
+                log_service_error("LANGUAGE ID FAILED", problem="speech recognized but no language detected")
+                emit_pipeline_event(stt, None, audio_format, success=False, error_stage="language_id",
+                                    error_msg="Spoken language could not be identified.",
+                                    requested_language=language, span=request_span,
+                                    detection={"mode": "auto", "outcome": LID_NO_DETECTION})
+                return jsonify({"error": "Spoken language could not be identified. "
+                                         "Please choose your language from the list and try again.",
+                                "transcription": stt}), 422
+            language = detected
+            tr_code = to_translator_code(language)
+
+        # Part I Track 1: warn when an auto-detected result looks unreliable
+        final_conf = stt["confidence_raw"] if stt["confidence_raw"] is not None else 0.0
+        language_uncertain = requested_language == AUTO_LANGUAGE and final_conf < AUTO_UNCERTAIN_BELOW
+        conf_text = (f"{stt['confidence_raw']:.3f}" if stt["confidence_raw"] is not None
+                     else "unavailable")   # raw value, same number the 0.50 check used
+        language_check = {
+            "uncertain": language_uncertain,
+            "threshold": AUTO_UNCERTAIN_BELOW,
+            "message": (f"We are not sure we identified your language correctly (detected {language}, "
+                        f"confidence {conf_text}). If this is wrong, please choose your "
+                        "language from the list and submit again.") if language_uncertain else None,
+        }
+        if requested_language == AUTO_LANGUAGE:
+            outcome = LID_UNCERTAIN if language_uncertain else LID_DETECTED
+            lid_span.set_attribute("language_id.outcome", outcome)
+            lid_span.set_attribute("language_id.detected", metric_language(language))
+            if lid["agreement"] is not None:
+                lid_span.set_attribute("language_id.agreement", lid["agreement"])
+            lid_span.set_attribute("language_id.uncertain", language_uncertain)
+        else:
+            # manual mode: nothing was detected; the user's choice is only in language_id.requested
+            # (ChatGPT review)
+            outcome = "manual"
+            lid_span.set_attribute("language_id.outcome", outcome)
+    emit_language_id_metrics(lid, outcome)   # does nothing in manual mode
+    # fixed labels for the G4 pipeline event (no text); detected only in auto mode
+    lid_event = {"mode": lid["mode"], "outcome": outcome}
+    if requested_language == AUTO_LANGUAGE:
+        lid_event["detected"] = metric_language(language)
 
     stage = "translate_to_en"   # Part G4: which step we are in, for error.stage
     try:
@@ -803,9 +1095,10 @@ def run_pipeline(audio_file, audio_format, request_span):
         audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
         timings["tts_ms"] = int(tts_ms)
     except Exception as e:
+        log_service_error("PIPELINE ERROR", stage=stage, error_type=type(e).__name__)
         emit_pipeline_event(stt, None, audio_format, success=False, error_stage=stage,
                             error_msg=f"{stage} failed", requested_language=language, exc=e,
-                            span=request_span)
+                            span=request_span, detection=lid_event)
         return jsonify({"error": "Pipeline error: " + str(e)[:300], "transcription": stt}), 502
 
     # Part G3: all three stages succeeded -> send the custom metrics to Application Insights.
@@ -824,10 +1117,14 @@ def run_pipeline(audio_file, audio_format, request_span):
 
     # Part G4: success event on the request span
     emit_pipeline_event(stt, analysis, audio_format, success=True, requested_language=language,
-                            span=request_span)
+                            span=request_span, detection=lid_event)
 
     return jsonify({
         "language": language,
+        "requested_language": requested_language,           # Part I Track 1: "auto" or a locale
+        "detected_language": stt.get("detected_language"),  # Part I Track 1: None in manual mode
+        "language_detection": stt.get("language_detection"),
+        "language_check": language_check,                    # Part I Track 1: low-confidence warning
         "transcription": {
             "text": stt["transcript"],
             "confidence": stt["confidence"],

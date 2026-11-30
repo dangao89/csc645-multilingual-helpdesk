@@ -21,6 +21,8 @@
     .hidden { display: none; }
     mark   { background: #ffe58a; border-radius: 3px; padding: 0 2px; }  /* Part H: low-confidence word */
     mark small { color: #7a5b00; }  /* Part H: score shown next to a flagged word */
+    /* Part I Track 1: low-confidence language warning */
+    .warn  { background: #fff4ce; border: 1px solid #e0b400; border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; }
   </style>
 </head>
 <body>
@@ -32,11 +34,18 @@
     <div>
       <label for="language">Language</label>
       <select id="language">
-        <option value="zh-CN">Chinese (zh-CN)</option>
+        <!-- Part I Track 1: "auto" lets Azure identify the spoken language (10 candidates) -->
+        <option value="auto" selected>Auto-detect (10 languages)</option>
         <option value="en-US">English (en-US)</option>
+        <option value="zh-CN">Chinese (zh-CN)</option>
         <option value="es-ES">Spanish (es-ES)</option>
-        <option value="ko-KR">Korean (ko-KR)</option>
         <option value="ja-JP">Japanese (ja-JP)</option>
+        <option value="ko-KR">Korean (ko-KR)</option>
+        <option value="fr-FR">French (fr-FR)</option>
+        <option value="de-DE">German (de-DE)</option>
+        <option value="pt-BR">Portuguese (pt-BR)</option>
+        <option value="ru-RU">Russian (ru-RU)</option>
+        <option value="it-IT">Italian (it-IT)</option>
       </select>
     </div>
     <div>
@@ -53,11 +62,15 @@
       <input type="file" id="fileInput" accept=".wav,.mp3,.m4a,.webm,.ogg,.aac">
     </div>
     <button id="submitBtn">Submit</button>
-    <span id="status"></span>
+    <span id="status" role="status" aria-live="polite"></span>  <!-- announced by screen readers -->
   </div>
 
   <!-- 2. Results panel (hidden until a result arrives) -->
   <div id="results" class="box hidden">
+    <!-- Part I Track 1: warning when the detected language may be wrong -->
+    <div id="langWarning" class="warn hidden" role="alert"></div>
+    <p id="detectedLang"></p>
+
     <h3>Transcript</h3>
     <p id="transcript"></p>
     <p class="note" id="confidence"></p>
@@ -108,11 +121,41 @@
     document.getElementById("playerSlot").appendChild(player);
 
     // ---------- E-JS 2: voice dropdown from GET /voices (D3) ----------
-    async function loadVoices() {
-      const res = await fetch("/voices?language=" + languageSel.value);
-      const data = await res.json();
+    let voicesRequestId = 0;   // only the newest /voices answer may fill the dropdown (ChatGPT review)
+
+    function showDefaultVoiceOption(text) {
       voiceSel.innerHTML = "";
-      for (const v of data.voices) {
+      const opt = document.createElement("option");
+      opt.value = "";                          // empty = server uses the language's default voice
+      opt.textContent = text;
+      voiceSel.appendChild(opt);
+    }
+
+    async function loadVoices() {
+      const myId = ++voicesRequestId;
+      // Part I Track 1: in Auto mode the language is not known yet, so the server
+      // uses the default voice of the language it detects (empty value = default)
+      if (languageSel.value === "auto") {
+        showDefaultVoiceOption("Default voice for the detected language");
+        return;
+      }
+      // while loading: show a neutral default (empty value) so Submit never sends
+      // the previous language's voice (ChatGPT review)
+      showDefaultVoiceOption("Loading voices... (default voice will be used)");
+      let voices;
+      try {
+        const res = await fetch("/voices?language=" + encodeURIComponent(languageSel.value));
+        if (!res.ok) throw new Error("HTTP " + res.status);           // 4xx/5xx -> fallback
+        const data = await res.json();
+        if (!Array.isArray(data.voices) || data.voices.length === 0) throw new Error("no voices");
+        voices = data.voices;
+      } catch (err) {
+        if (myId === voicesRequestId) showDefaultVoiceOption("Default voice");
+        return;
+      }
+      if (myId !== voicesRequestId) return;    // the user changed language meanwhile: drop this answer
+      voiceSel.innerHTML = "";
+      for (const v of voices) {
         const opt = document.createElement("option");
         opt.value = v.name;
         opt.textContent = v.name + " (" + v.persona + ")";
@@ -164,6 +207,7 @@
       form.append("language", languageSel.value);
       form.append("voice", voiceSel.value);
 
+      clearResults();                          // never show the previous patient's results (ChatGPT review)
       statusEl.textContent = "Processing...";
       submitBtn.disabled = true;
       try {
@@ -203,8 +247,47 @@
       });
     }
 
+    // ---------- Part I Track 1: language names for display ----------
+    const LANGUAGE_NAMES = {
+      "en-US": "English", "en-GB": "English (UK)", "zh-CN": "Chinese", "zh-TW": "Chinese (Taiwan)",
+      "es-ES": "Spanish", "es-MX": "Spanish (Mexico)", "ja-JP": "Japanese", "ko-KR": "Korean",
+      "fr-FR": "French", "de-DE": "German", "pt-BR": "Portuguese", "ru-RU": "Russian", "it-IT": "Italian"
+    };
+    const languageName = (code) => (LANGUAGE_NAMES[code] || code) + " (" + code + ")";
+
+    function showLanguage(data) {
+      const lang = document.getElementById("detectedLang");
+      const warn = document.getElementById("langWarning");
+      lang.textContent = data.requested_language === "auto"
+        ? "Detected language: " + languageName(data.detected_language)
+        : "Language: " + languageName(data.language) + " (chosen by you)";
+      const check = data.language_check || {};
+      if (check.uncertain) {
+        warn.textContent = check.message;      // text only, no HTML
+        warn.classList.remove("hidden");
+      } else {
+        warn.textContent = "";
+        warn.classList.add("hidden");
+      }
+    }
+
+    // Hide and empty the results panel and stop the previous reply audio.
+    function clearResults() {
+      document.getElementById("results").classList.add("hidden");
+      for (const id of ["langWarning", "detectedLang", "transcript", "confidence", "retryInfo",
+                        "wordView", "lowWords", "translation", "keyPhrases", "entities",
+                        "sentiment", "summary", "replyText", "timings"]) {
+        document.getElementById(id).textContent = "";
+      }
+      document.getElementById("langWarning").classList.add("hidden");
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+    }
+
     // ---------- E-JS 5: fill the results panel ----------
     function showResults(data) {
+      showLanguage(data);                      // Part I Track 1
       // Part H item 1: normal transcript, then the word-by-word check
       const t = data.transcription;
       document.getElementById("transcript").textContent = t.text;
