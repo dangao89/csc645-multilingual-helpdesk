@@ -1,11 +1,22 @@
-# app.py — Multilingual Help Desk (B: /transcribe, C1: /analyze, C2: /process, D2-D3: TTS + voices, E: web page, G: Application Insights, H: confidence-aware retry + SQLite log + /stats)
+# app.py — Multilingual Help Desk (Part I Track 2: keys from Azure Key Vault; B: /transcribe, C1: /analyze, C2: /process, D2-D3: TTS + voices, E: web page, G: Application Insights, H: confidence-aware retry + SQLite log + /stats)
 
 # Part G2: Application Insights MUST be initialized first (Pitfall 1)
 from dotenv import load_dotenv
 load_dotenv()  # load .env before everything else
 
+# Part I Track 2: every key comes from Azure Key Vault (managed identity on Azure, `az login` locally).
+# There is NO fallback to .env or App Settings: if AZURE_KEY_VAULT_URL is missing the app stops.
+# The App Insights connection string is read FIRST, because telemetry cannot start without it.
+# (That one read happens before telemetry exists, so it is not traced; the three service keys
+# further down are read inside a traced span. Deliberate exception to Pitfall 1: azure-identity
+# is imported before telemetry, but Azure SDK tracing is checked at call time, so later vault
+# calls are still traced.)
+from keyvault_secrets import get_secret_value, key_vault_host
+KEY_VAULT_HOST = key_vault_host()          # raises if AZURE_KEY_VAULT_URL is not set
+SECRETS_SOURCE = "key_vault"
+
 from telemetry import init_telemetry
-init_telemetry()  # initialize before Flask or any Azure SDK imports
+init_telemetry(get_secret_value("appinsights-connection-string"))  # value passed directly, never stored in os.environ
 
 import os
 import json
@@ -35,11 +46,32 @@ import traceback                       # Part G4: safe stack trace for exception
 from contextlib import contextmanager  # Part G5: stage_span helper
 from opentelemetry.trace import Status, StatusCode   # Part G5: mark a failed stage span
 
-SPEECH_KEY = os.getenv("AZURE_SPEECH_KEY")
+# ---------------- Part I Track 2: read the 3 service keys from Key Vault ----------------
+# Done inside a span with a timing metric, so the startup read shows up in Application Insights
+# (spec p36 Evidence). The values live only in these module variables (not in os.environ, so
+# child processes such as ffmpeg do not inherit them). Only names and the vault host are logged.
+keyvault_load_hist = metrics.get_meter("memo-analyzer").create_histogram("keyvault_secret_load_ms")
+_kv_start = time.perf_counter()
+try:
+    with trace.get_tracer("memo-analyzer").start_as_current_span("startup.keyvault_load_secrets") as _kv_span:
+        _kv_span.set_attribute("keyvault.host", KEY_VAULT_HOST)
+        SPEECH_KEY = get_secret_value("azure-speech-key")
+        LANGUAGE_KEY = get_secret_value("azure-language-key")
+        TRANSLATOR_KEY = get_secret_value("azure-translator-key")
+        _kv_span.set_attribute("keyvault.secrets_loaded", 3)
+except Exception:
+    try:
+        trace.get_tracer_provider().force_flush(5000)   # send the failed span to App Insights before stopping
+    except Exception:
+        pass                                            # a telemetry problem must not hide the real startup error
+    raise
+_kv_ms = (time.perf_counter() - _kv_start) * 1000
+keyvault_load_hist.record(_kv_ms, {"source": "key_vault"})
+print(f"Key Vault: loaded 3 service keys from {KEY_VAULT_HOST} in {_kv_ms:.0f} ms (values not shown)")
+
+# Non-secret settings stay in App Settings / .env
 SPEECH_REGION = os.getenv("AZURE_SPEECH_REGION")
-LANGUAGE_KEY = os.getenv("AZURE_LANGUAGE_KEY")
 LANGUAGE_ENDPOINT = os.getenv("AZURE_LANGUAGE_ENDPOINT")
-TRANSLATOR_KEY = os.getenv("AZURE_TRANSLATOR_KEY")
 TRANSLATOR_REGION = os.getenv("AZURE_TRANSLATOR_REGION")
 TRANSLATOR_URL = "https://api.cognitive.microsofttranslator.com/translate"
 
@@ -585,7 +617,8 @@ def home():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok"})
+    # Part I Track 2: show WHERE the keys came from (names only, never values)
+    return jsonify({"status": "ok", "secrets_source": SECRETS_SOURCE})
 
 
 class AudioError(Exception):
