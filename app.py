@@ -650,7 +650,8 @@ def transcribe_upload(file, language, endpoint="/transcribe"):
         except RuntimeError as e:
             msg = str(e)
             if "format" in msg.lower() or "header" in msg.lower():
-                raise AudioError("Unsupported audio format: " + msg, 415)
+                log_service_error("AUDIO FORMAT REJECTED", endpoint=endpoint, error_type=type(e).__name__)
+                raise AudioError("Unsupported audio format. Please upload a 16kHz mono WAV file.", 415)
             raise
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)  # delete temp file
@@ -745,7 +746,7 @@ def transcribe():
     except RuntimeError as e:
         log_service_error("SPEECH FAILED", endpoint="/transcribe", error_type=type(e).__name__,
                           **sdk_error_summary(e))   # category + codes only, never the raw text
-        return jsonify({"error": "Speech service error: " + str(e)}), 502
+        return jsonify({"error": "Speech service error. Please try again."}), 502
 
 
 # ---------------- Part C: Language analysis ----------------
@@ -780,7 +781,7 @@ def analyze_text(text, locale="en"):
         le = text_client.recognize_linked_entities(docs, language=lang)[0]
         if le.is_error:
             log_service_error("LINKED ENTITIES UNAVAILABLE", code=le.error.code)   # optional feature
-            linked = {"available": False, "reason": le.error.message}
+            linked = {"available": False, "reason": "Linked entities unavailable"}
         else:
             linked = {"available": True, "items": [
                 {"name": e.name, "url": e.url, "source": e.data_source} for e in le.entities
@@ -788,7 +789,7 @@ def analyze_text(text, locale="en"):
     except Exception as e:
         log_service_error("LINKED ENTITIES UNAVAILABLE", status=getattr(e, "status_code", None),
                           error_type=type(e).__name__)
-        linked = {"available": False, "reason": str(e)[:200]}
+        linked = {"available": False, "reason": "Linked entities unavailable"}
 
     return {
         "text": text,
@@ -822,7 +823,9 @@ def analyze():
     try:
         return jsonify(analyze_text(text, data.get("language", "en")))
     except Exception as e:
-        return jsonify({"error": "Language service error: " + str(e)[:300]}), 502
+        log_service_error("LANGUAGE FAILED", endpoint="/analyze", status=getattr(e, "status_code", None),
+                          error_type=type(e).__name__)
+        return jsonify({"error": "Language service error. Please try again."}), 502
 
 
 # ---------------- Part D: Text-to-Speech ----------------
@@ -984,8 +987,8 @@ def run_pipeline(audio_file, audio_format, request_span):
     except AudioError as e:
         # Part G4: bad upload (missing file, unsupported format, too large)
         # (4xx -> attributes only, no exception recorded)
-        # telemetry gets a fixed text only: str(e) can contain a raw Speech SDK message
-        # (ChatGPT G5 review); the patient still sees the full message in the response
+        # every AudioError message is written by this app (no raw SDK text since the
+        # Track 2 clean-up), so it is safe to return; telemetry still gets a fixed text
         emit_pipeline_event(None, None, audio_format, success=False, error_stage="upload",
                             error_msg=f"Bad upload (HTTP {e.status})", requested_language=language,
                             span=request_span)
@@ -996,14 +999,14 @@ def run_pipeline(audio_file, audio_format, request_span):
         emit_pipeline_event(None, None, audio_format, success=False, error_stage="stt",
                             error_msg="Speech service error", requested_language=language, exc=e,
                             span=request_span)
-        return jsonify({"error": "Speech service error: " + str(e)}), 502
+        return jsonify({"error": "Speech service error. Please try again."}), 502
     except Exception as e:
         # anything unexpected in upload/STT (ChatGPT G4 review)
         log_service_error("PIPELINE ERROR", stage="stt", error_type=type(e).__name__)
         emit_pipeline_event(None, None, audio_format, success=False, error_stage="stt",
                             error_msg="Unexpected STT error", requested_language=language, exc=e,
                             span=request_span)
-        return jsonify({"error": "Speech-to-text failed: " + str(e)[:300]}), 502
+        return jsonify({"error": "Speech-to-text failed. Please try again."}), 502
     timings["stt_ms"] = int(stt_ms)   # includes the retry, if any
 
     if not stt["transcript"]:
@@ -1132,7 +1135,7 @@ def run_pipeline(audio_file, audio_format, request_span):
         emit_pipeline_event(stt, None, audio_format, success=False, error_stage=stage,
                             error_msg=f"{stage} failed", requested_language=language, exc=e,
                             span=request_span, detection=lid_event)
-        return jsonify({"error": "Pipeline error: " + str(e)[:300], "transcription": stt}), 502
+        return jsonify({"error": f"Pipeline error at the {stage} stage. Please try again.", "transcription": stt}), 502
 
     # Part G3: all three stages succeeded -> send the custom metrics to Application Insights.
     # Monitoring must never break the patient's request, so errors are only printed.
@@ -1284,7 +1287,8 @@ def stats():
                 " GROUP BY requested_locale ORDER BY requested_locale",
                 [RETRY_CONFIDENCE] + params).fetchall()
     except sqlite3.Error as e:
-        return jsonify({"error": "Could not read the SQLite log: " + str(e)}), 500
+        log_service_error("SQLITE READ FAILED", endpoint="/stats", error_type=type(e).__name__)
+        return jsonify({"error": "Could not read the SQLite log."}), 500
 
     return jsonify({
         "scope": scope,
