@@ -1,5 +1,6 @@
 #!/bin/bash
-apt-get update && apt-get install -y ffmpeg
+# ffmpeg now comes from the imageio-ffmpeg pip package (requirements.txt),
+# so it is no longer installed with apt-get on every start (F1 CPU quota).
 if [ -f antenv/bin/activate ]; then
   source antenv/bin/activate
 else

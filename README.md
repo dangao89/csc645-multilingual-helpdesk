@@ -37,7 +37,7 @@ All resources are in resource group `cs345-speech-rg` (group metadata in eastus)
 | `index.html` | Frontend: record or upload audio, language picker (Auto by default), results and reply audio |
 | `telemetry.py` | `init_telemetry(connection_string)`: Azure Monitor OpenTelemetry setup |
 | `keyvault_secrets.py` | Reads secrets from Key Vault (managed identity on Azure, `az login` locally) |
-| `startup.sh` | App Service startup: installs ffmpeg, then starts gunicorn |
+| `startup.sh` | App Service startup: activates the build environment and starts gunicorn (ffmpeg comes from the `imageio-ffmpeg` package, not apt-get, to stay inside the F1 CPU quota) |
 | `requirements.txt` | Python dependencies |
 | `.env.example` | The environment variables the app needs (placeholders only) |
 
@@ -178,8 +178,8 @@ az webapp up --resource-group cs345-speech-rg --name cs345-speech-gaod26 --runti
 mv ../env_backup .env
 ```
 
-On F1 the first start after a deploy can take several minutes (startup.sh installs ffmpeg), and
-the first requests may return 504 until it finishes. Check with:
+On F1 the first start after a deploy can be slow, and the first requests may return 504 until
+it finishes. Check with:
 
 ```
 curl https://cs345-speech-gaod26.azurewebsites.net/health
@@ -213,7 +213,7 @@ az group delete --name cs345-speech-rg --yes --no-wait
 
 ## Run locally
 
-1. `pip install -r requirements.txt` (ffmpeg is also needed for non-WAV audio).
+1. `pip install -r requirements.txt` (non-WAV audio uses the ffmpeg binary bundled in `imageio-ffmpeg`, installed from requirements.txt).
 2. `az login` with an account that has `Key Vault Secrets User` or `Key Vault Secrets Officer` on the vault.
 3. Copy `.env.example` to `.env` and fill in the non-secret values. No keys go in `.env`.
 4. `python app.py` (runs on http://127.0.0.1:8000).

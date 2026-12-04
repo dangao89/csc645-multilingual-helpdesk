@@ -462,14 +462,28 @@ except sqlite3.Error as e:          # never stop the app because of the log
     print("WARNING: could not create the SQLite log:", e)
 
 
+def find_ffmpeg():
+    """Path of an ffmpeg program, or None.
+    First choice: the ffmpeg binary bundled in the imageio-ffmpeg pip package, so the
+    App Service no longer runs apt-get install ffmpeg on every start (professor's 12/4
+    email: that install uses up the F1 quota of 60 CPU-minutes a day).
+    Fallback: an ffmpeg already on PATH (e.g. Homebrew on my Mac)."""
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return shutil.which("ffmpeg")
+
+
 def to_wav_16k_mono(src_path):
     """Convert non-WAV audio to 16kHz mono WAV with ffmpeg. Returns None if not possible."""
-    if shutil.which("ffmpeg") is None:
-        log_service_error("FFMPEG ERROR", problem="ffmpeg is not installed (startup.sh installs it on every start)")
+    ffmpeg_exe = find_ffmpeg()
+    if ffmpeg_exe is None:
+        log_service_error("FFMPEG ERROR", problem="ffmpeg not found (imageio-ffmpeg missing and none on PATH)")
         return None
     out_path = src_path + ".converted.wav"
     result = subprocess.run(
-        ["ffmpeg", "-y", "-i", src_path, "-ac", "1", "-ar", "16000", out_path],
+        [ffmpeg_exe, "-y", "-i", src_path, "-ac", "1", "-ar", "16000", out_path],
         capture_output=True,
     )
     if result.returncode != 0:
